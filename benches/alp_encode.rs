@@ -13,6 +13,7 @@ use std::mem::MaybeUninit;
 
 const LEN: usize = 1024;
 const POOL: usize = 128;
+const SHORT_LEN: usize = 16;
 
 /// A small linear congruential generator, to keep the benchmarks dependency-free and repeatable.
 struct Lcg(u64);
@@ -36,8 +37,10 @@ fn round_to(value: f64, decimals: i32) -> f64 {
     (value * scale).round() / scale
 }
 
-/// Pools of `POOL` inputs of `LEN` values, each pool of one kind. Within a pool the inputs differ
-/// in magnitude or in the number of decimals, so the best exponents move from input to input.
+/// Pools of `POOL` inputs of `LEN` values, each pool of one kind, and one of `SHORT_LEN` values.
+/// Within a pool the inputs differ in magnitude or in the number of decimals, so the best
+/// exponents move from input to input. The last three pools hold little information per value,
+/// which is where the search stops a pair soonest.
 fn pools<F: ALPFloat>() -> Vec<(&'static str, Vec<Vec<F>>)> {
     let convert = |values: Vec<f64>| -> Vec<F> {
         values
@@ -87,11 +90,37 @@ fn pools<F: ALPFloat>() -> Vec<(&'static str, Vec<Vec<F>>)> {
             })
             .collect()
     });
+    // One repeated value, as a status flag or a set point gives. A pair is settled by its first
+    // value, so this is where checking a bound late costs the most.
+    let constant = build(&|k, rng| {
+        let value = round_to(10f64.powf(rng.next_unit() * 4.0), (k % 4) as i32);
+        vec![value; LEN]
+    });
+    // Two values in no order. Most pairs are settled within four values.
+    let two_valued = build(&|_, rng| (0..LEN).map(|_| (rng.next_unit() * 2.0).floor()).collect());
+    // A value that changes once in the block. Where the change comes late, the first sampled
+    // values are equal and a check after four of them settles nothing.
+    let stepped = build(&|k, rng| {
+        let low = round_to(10f64.powf(rng.next_unit() * 3.0), 1 + (k % 3) as i32);
+        let change = LEN / 8 + (rng.next_unit() * (LEN * 3 / 4) as f64) as usize;
+        (0..LEN)
+            .map(|i| if i < change { low } else { low + 1.0 })
+            .collect()
+    });
+    // Short blocks are where a faster scorer has the least to gain.
+    let short_decimal = decimal
+        .iter()
+        .map(|input| input[..SHORT_LEN].to_vec())
+        .collect();
     vec![
         ("rotating_decimal", decimal),
+        ("rotating_decimal_16", short_decimal),
         ("rotating_integer", integer),
         ("rotating_full_precision", full_precision),
         ("rotating_two_decimals", two_decimals),
+        ("rotating_constant", constant),
+        ("rotating_two_valued", two_valued),
+        ("rotating_stepped", stepped),
     ]
 }
 
