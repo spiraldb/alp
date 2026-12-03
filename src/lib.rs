@@ -81,8 +81,8 @@
 //! let validity = alp::ValidityBitmap::new(&[0b1101], 0, values.len());
 //!
 //! let encoder = alp::RDEncoder::new_masked(&values, validity);
-//! let split = encoder.split_masked(&values, validity);
-//! assert!(split.left_exceptions().is_empty());
+//! let (_left, _right, positions, _exceptions) = encoder.split_parts_masked(&values, validity);
+//! assert!(positions.is_empty());
 //! ```
 //!
 //! # Bit-packing

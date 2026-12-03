@@ -35,14 +35,8 @@ impl<'a> ValidityBitmap<'a> {
 
     /// Returns the number of values the bitmap covers.
     #[inline]
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.len
-    }
-
-    /// Returns `true` if the bitmap covers no values.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
     }
 
     /// Returns the number of valid values.

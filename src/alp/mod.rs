@@ -1353,7 +1353,7 @@ mod tests {
     fn mixed_values(len: usize) -> Vec<f64> {
         (0..len)
             .map(|i| match i {
-                _ if i < 1100 => std::f64::consts::PI * i as f64,
+                _ if i < 1100 => std::f64::consts::PI * (i + 1) as f64,
                 _ if i % 13 == 0 => 1.0 / 3.0,
                 _ => 10.0 + (i % 700) as f64 / 100.0,
             })
@@ -1366,13 +1366,16 @@ mod tests {
             let values = mixed_values(len);
             let bytes = crate::validity::bitmap_bytes(&vec![true; len], 3);
             let masked = encode_masked(&values, ValidityBitmap::new(&bytes, 3, len));
+            // The first value is an exception, so the fill value is found late.
+            assert!(len == 0 || masked.2[0] == 0, "len {len}");
             assert_eq!(masked, encode(&values, None), "len {len}");
         }
 
-        let all_exceptions: Vec<f64> = (0..1500).map(|i| std::f64::consts::PI * i as f64).collect();
+        let all_exceptions = vec![f64::INFINITY; 1500];
         let bytes = vec![0xff; 1500usize.div_ceil(8)];
         let masked = encode_masked(&all_exceptions, ValidityBitmap::new(&bytes, 0, 1500));
-        assert_eq!(masked, encode(&all_exceptions, Some(masked.0)));
+        assert_eq!(masked.2.len(), 1500);
+        assert_eq!(masked, encode(&all_exceptions, None));
     }
 
     #[test]
@@ -1424,6 +1427,9 @@ mod tests {
             .expect("a valid value that is not an exception")];
         for i in (0..len).filter(|&i| !valid[i]) {
             assert_eq!(encoded[i], fill, "null at {i}");
+        }
+        for &i in &indices {
+            assert_eq!(encoded[i as usize], fill, "exception at {i}");
         }
 
         let mut decoded = decode::<f64>(&encoded, exponents);

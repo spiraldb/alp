@@ -535,35 +535,7 @@ impl RDEncoder {
     where
         T: ALPRDFloat,
     {
-        self.make_split(self.split_parts(doubles))
-    }
-
-    /// Encodes the valid values into a [`Split`].
-    ///
-    /// See [`Self::split_parts_masked`] for how nulls are encoded.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `validity` is not the same length as `doubles`, or if the encoder holds no
-    /// dictionary entries.
-    #[inline]
-    pub fn split_masked<T>(&self, doubles: &[T], validity: ValidityBitmap) -> Split<T, T::UINT>
-    where
-        T: ALPRDFloat,
-    {
-        self.make_split(self.split_parts_masked(doubles, validity))
-    }
-
-    /// Collects the output of [`Self::split_parts`] into a [`Split`].
-    #[inline]
-    fn make_split<T>(
-        &self,
-        parts: (Vec<u16>, Vec<T::UINT>, Vec<u64>, Vec<u16>),
-    ) -> Split<T, T::UINT>
-    where
-        T: ALPRDFloat,
-    {
-        let (left_parts, right_parts, exception_pos, exception_values) = parts;
+        let (left_parts, right_parts, exception_pos, exception_values) = self.split_parts(doubles);
 
         // TODO(aduffy): pack the exception positions.
         let left_exceptions = Exceptions::new(exception_values, exception_pos);
@@ -1796,14 +1768,21 @@ mod test {
         assert_eq!(garbage_encoder.codes(), encoder.codes());
         assert_eq!(garbage_encoder.right_bit_width(), encoder.right_bit_width());
 
-        let split = encoder.split_masked(&zeros, validity);
-        let garbage_split = encoder.split_masked(&garbage, validity);
-        assert!(split.left_exceptions().is_empty());
-        assert_eq!(garbage_split.left_parts(), split.left_parts());
-        assert_eq!(garbage_split.right_parts(), split.right_parts());
-        assert!(garbage_split.left_exceptions().is_empty());
+        let (left, right, positions, exceptions) = encoder.split_parts_masked(&zeros, validity);
+        assert!(positions.is_empty() && exceptions.is_empty());
+        assert_eq!(
+            encoder.split_parts_masked(&garbage, validity),
+            (left.clone(), right.clone(), positions, exceptions)
+        );
 
-        let decoded = split.decode();
+        let decoded = alp_rd_decode::<f64>(
+            &left,
+            encoder.codes(),
+            encoder.right_bit_width(),
+            &right,
+            &[],
+            &[],
+        );
         for i in (0..len).filter(|&i| valid[i]) {
             assert_eq!(decoded[i].to_bits(), clean[i].to_bits(), "value at {i}");
         }
