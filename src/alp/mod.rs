@@ -1,6 +1,8 @@
+use crate::ValidityBitmap;
 use crate::sample::SamplePlan;
+use crate::validity::low_bits;
 use itertools::Itertools;
-use num_traits::{CheckedSub, Float, PrimInt, ToPrimitive};
+use num_traits::{CheckedSub, Float, PrimInt, ToPrimitive, Zero};
 use std::fmt::{Display, Formatter};
 use std::mem::{MaybeUninit, size_of, transmute, transmute_copy};
 
@@ -76,6 +78,204 @@ pub fn encode_into<F: ALPFloat>(
         patch_values,
         chunk_offsets,
     )
+}
+
+/// Encodes the valid values of an array into a buffer owned by the caller, returning the
+/// exponents used.
+///
+/// This is [`encode_into`] for an array with nulls. A clear bit in `validity` marks a null, whose
+/// value can hold any bits. Nulls do not change the result:
+///
+/// - The exponent search samples only valid values.
+/// - A null never becomes an exception, so the patches hold only valid values.
+/// - The slot of a null holds the fill value, as the slot of an exception does, so it does not
+///   widen the range of the encoded integers.
+///
+/// The fill value is the first valid value that is not an exception, in array order. If there is
+/// none, nulls hold zero and exceptions keep their raw encoding. When every value is valid, the
+/// result is the same as the result of [`encode_into`].
+///
+/// If no value is valid and `exponents` is `None`, the exponents are `e = 0, f = 0`.
+///
+/// # Panics
+///
+/// Panics if `encoded` or `validity` is not the same length as `values`, or if any of
+/// `patch_indices`, `patch_values` or `chunk_offsets` is non-empty.
+#[inline]
+pub fn encode_masked_into<F: ALPFloat>(
+    values: &[F],
+    validity: ValidityBitmap,
+    exponents: Option<Exponents>,
+    encoded: &mut [MaybeUninit<F::ALPInt>],
+    patch_indices: &mut Vec<u64>,
+    patch_values: &mut Vec<F>,
+    chunk_offsets: &mut Vec<u64>,
+) -> Exponents {
+    assert_eq!(
+        encoded.len(),
+        values.len(),
+        "encode_masked_into: output buffer must hold exactly one element per value"
+    );
+    assert_eq!(
+        validity.len(),
+        values.len(),
+        "encode_masked_into: validity must hold exactly one bit per value"
+    );
+    assert!(
+        patch_indices.is_empty() && patch_values.is_empty() && chunk_offsets.is_empty(),
+        "encode_masked_into: patch and chunk offset outputs must start empty"
+    );
+
+    let exp = exponents.unwrap_or_else(|| find_best_exponents_masked(values, validity));
+    encode_masked_chunks(
+        values,
+        validity,
+        exp,
+        encoded,
+        patch_indices,
+        patch_values,
+        chunk_offsets,
+    );
+
+    exp
+}
+
+/// Finds the best exponents for the valid values, sampled as [`ALPFloat::find_best_exponents`]
+/// samples all values.
+#[inline]
+fn find_best_exponents_masked<F: ALPFloat>(values: &[F], validity: ValidityBitmap) -> Exponents {
+    let plan = SamplePlan::subsample(validity.true_count(), SAMPLE_SIZE, SAMPLE_BLOCK);
+    let sample = plan.gather_valid(values, validity);
+
+    if sample.is_empty() {
+        return Exponents { e: 0, f: 0 };
+    }
+
+    F::find_best_exponents(&sample)
+}
+
+/// Encodes `values` chunk by chunk, recording exceptions only for valid values.
+#[inline]
+fn encode_masked_chunks<T: ALPFloat>(
+    values: &[T],
+    validity: ValidityBitmap,
+    exp: Exponents,
+    encoded: &mut [MaybeUninit<T::ALPInt>],
+    patch_indices: &mut Vec<u64>,
+    patch_values: &mut Vec<T>,
+    chunk_offsets: &mut Vec<u64>,
+) {
+    let mut fill_value: Option<T::ALPInt> = None;
+
+    // Slots before this position were encoded before a fill value was known.
+    let mut unfilled_end = values.len();
+
+    for (chunk_idx, chunk) in values.chunks(ENCODE_CHUNK_SIZE).enumerate() {
+        let chunk_start = chunk_idx * ENCODE_CHUNK_SIZE;
+        chunk_offsets.push(patch_indices.len() as u64);
+
+        let output = &mut encoded[chunk_start..chunk_start + chunk.len()];
+
+        // Pass 1 is branchless over the whole chunk, nulls included, so that it vectorizes as the
+        // loop in `encode_chunk_unchecked` does.
+        let mut chunk_patch_count = 0;
+        for (output, &v) in output.iter_mut().zip(chunk) {
+            let encoded = T::encode_single_unchecked(v, exp);
+            let decoded = T::decode_single(encoded, exp);
+            chunk_patch_count += !decoded.is_eq(v) as usize;
+            output.write(encoded);
+        }
+
+        // SAFETY: pass 1 initialized every element of `output`.
+        let output: &mut [T::ALPInt] = unsafe {
+            std::slice::from_raw_parts_mut(output.as_mut_ptr().cast::<T::ALPInt>(), chunk.len())
+        };
+
+        // Unused flags stay zero for a partial final chunk.
+        let mut is_exception = [0u8; ENCODE_CHUNK_SIZE];
+        if chunk_patch_count > 0 {
+            for ((&encoded, &value), exception) in output.iter().zip(chunk).zip(&mut is_exception) {
+                *exception = u8::from(!T::decode_single(encoded, exp).is_eq(value));
+            }
+        }
+
+        // Pass 2 goes one validity word at a time, so null lanes never become exceptions.
+        for word_start in (0..chunk.len()).step_by(64) {
+            let word_len = (chunk.len() - word_start).min(64);
+            let valid = validity.word(chunk_start + word_start);
+            let failed = flags_to_bits(&is_exception[word_start..word_start + word_len]);
+            let valid_failures = failed & valid;
+
+            if fill_value.is_none() {
+                let valid_successes = valid & !failed;
+                if valid_successes != 0 {
+                    let index = word_start + valid_successes.trailing_zeros() as usize;
+                    fill_value = Some(output[index]);
+                    unfilled_end = chunk_start + word_start;
+                }
+            }
+
+            let mut failures = valid_failures;
+            while failures != 0 {
+                let index = word_start + failures.trailing_zeros() as usize;
+                patch_indices.push((chunk_start + index) as u64);
+                patch_values.push(chunk[index]);
+                failures &= failures - 1;
+            }
+
+            if let Some(fill) = fill_value {
+                let mut holes = (!valid & low_bits(word_len)) | valid_failures;
+                while holes != 0 {
+                    output[word_start + holes.trailing_zeros() as usize] = fill;
+                    holes &= holes - 1;
+                }
+            }
+        }
+    }
+
+    // Fill the slots that were encoded before the fill value was known. Without a fill value,
+    // exceptions keep their raw encoding, as `encode_into` leaves them.
+    if let Some(fill) = fill_value {
+        for &index in patch_indices.iter() {
+            if index as usize >= unfilled_end {
+                break;
+            }
+            encoded[index as usize].write(fill);
+        }
+    }
+
+    let null_fill = fill_value.unwrap_or_else(T::ALPInt::zero);
+    for word_start in (0..unfilled_end).step_by(64) {
+        let word_len = (values.len() - word_start).min(64);
+        let mut nulls = !validity.word(word_start) & low_bits(word_len);
+        while nulls != 0 {
+            encoded[word_start + nulls.trailing_zeros() as usize].write(null_fill);
+            nulls &= nulls - 1;
+        }
+    }
+}
+
+/// Packs one-byte flags, each 0 or 1, into a word: flag `i` goes to bit `i`.
+#[inline]
+fn flags_to_bits(flags: &[u8]) -> u64 {
+    debug_assert!(flags.len() <= 64);
+
+    let (blocks, rest) = flags.as_chunks::<8>();
+    let mut bits = 0u64;
+
+    for (block_idx, &block) in blocks.iter().enumerate() {
+        // Each byte is 0 or 1. The multiply moves byte `i` to bit `56 + i`, and no two partial
+        // products add into the same bit.
+        let packed = u64::from_le_bytes(block).wrapping_mul(0x0102_0408_1020_4080) >> 56;
+        bits |= packed << (block_idx * 8);
+    }
+
+    let rest_start = blocks.len() * 8;
+    for (offset, &flag) in rest.iter().enumerate() {
+        bits |= u64::from(flag) << (rest_start + offset);
+    }
+
+    bits
 }
 
 /// Finds the best exponent pair for a given set of values, trying to minimize the number of
@@ -1121,5 +1321,143 @@ mod tests {
         assert_eq!(encode_single(1.234f64, exponents), Some(1234));
         assert_eq!(encode_single(std::f64::consts::PI, exponents), None);
         assert_eq!(decode_single::<f64>(1234, exponents), 1.234);
+    }
+
+    /// The outputs of one masked or unmasked encode.
+    type Encoded<F> = (
+        Exponents,
+        Vec<<F as ALPFloat>::ALPInt>,
+        Vec<u64>,
+        Vec<F>,
+        Vec<u64>,
+    );
+
+    fn encode_masked<F: ALPFloat>(values: &[F], validity: ValidityBitmap) -> Encoded<F> {
+        let mut encoded = Vec::with_capacity(values.len());
+        let (mut indices, mut patches, mut offsets) = (vec![], vec![], vec![]);
+        let exponents = encode_masked_into(
+            values,
+            validity,
+            None,
+            &mut encoded.spare_capacity_mut()[..values.len()],
+            &mut indices,
+            &mut patches,
+            &mut offsets,
+        );
+        // SAFETY: `encode_masked_into` initializes one element per value.
+        unsafe { encoded.set_len(values.len()) };
+        (exponents, encoded, indices, patches, offsets)
+    }
+
+    /// Valid values with decimals, exceptions, and a long run of exceptions at the start.
+    fn mixed_values(len: usize) -> Vec<f64> {
+        (0..len)
+            .map(|i| match i {
+                _ if i < 1100 => std::f64::consts::PI * i as f64,
+                _ if i % 13 == 0 => 1.0 / 3.0,
+                _ => 10.0 + (i % 700) as f64 / 100.0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn masked_encode_with_all_valid_matches_encode() {
+        for len in [0, 1, 63, 1024, 1100, 2500, 4096] {
+            let values = mixed_values(len);
+            let bytes = crate::validity::bitmap_bytes(&vec![true; len], 3);
+            let masked = encode_masked(&values, ValidityBitmap::new(&bytes, 3, len));
+            assert_eq!(masked, encode(&values, None), "len {len}");
+        }
+
+        let all_exceptions: Vec<f64> = (0..1500).map(|i| std::f64::consts::PI * i as f64).collect();
+        let bytes = vec![0xff; 1500usize.div_ceil(8)];
+        let masked = encode_masked(&all_exceptions, ValidityBitmap::new(&bytes, 0, 1500));
+        assert_eq!(masked, encode(&all_exceptions, Some(masked.0)));
+    }
+
+    #[test]
+    fn masked_encode_ignores_null_payloads() {
+        let len = 2500;
+        let offset = 5;
+        let valid: Vec<bool> = (0..len)
+            .map(|i| i >= 64 && i % 7 != 0 && ![1023, 1024, 2047, 2048].contains(&i))
+            .collect();
+        let bytes = crate::validity::bitmap_bytes(&valid, offset);
+        let validity = ValidityBitmap::new(&bytes, offset, len);
+
+        let clean = mixed_values(len);
+        let with_payload = |payload: &dyn Fn(usize) -> f64| -> Vec<f64> {
+            (0..len)
+                .map(|i| if valid[i] { clean[i] } else { payload(i) })
+                .collect()
+        };
+        let zeros = with_payload(&|_| 0.0);
+        let garbage = with_payload(&|i| match i % 5 {
+            0 => f64::NAN,
+            1 => f64::INFINITY,
+            2 => -1e300,
+            3 => f64::from_bits(0xdead_beef_cafe_babe),
+            _ => std::f64::consts::E * i as f64,
+        });
+
+        let (exponents, encoded, indices, patches, offsets) = encode_masked(&zeros, validity);
+        assert_eq!(
+            encode_masked(&garbage, validity),
+            (
+                exponents,
+                encoded.clone(),
+                indices.clone(),
+                patches.clone(),
+                offsets.clone()
+            )
+        );
+
+        // The exponents are those of the valid values alone.
+        let valid_values: Vec<f64> = (0..len).filter(|&i| valid[i]).map(|i| clean[i]).collect();
+        assert_eq!(exponents, encode(&valid_values, None).0);
+
+        // Patches hold only valid values, and nulls hold the fill value of the encoded range.
+        assert!(indices.iter().all(|&i| valid[i as usize]));
+        assert_eq!(offsets.len(), len.div_ceil(ENCODE_CHUNK_SIZE));
+        let fill = encoded[(0..len)
+            .find(|&i| valid[i] && !indices.contains(&(i as u64)))
+            .expect("a valid value that is not an exception")];
+        for i in (0..len).filter(|&i| !valid[i]) {
+            assert_eq!(encoded[i], fill, "null at {i}");
+        }
+
+        let mut decoded = decode::<f64>(&encoded, exponents);
+        for (&index, &value) in indices.iter().zip(&patches) {
+            decoded[index as usize] = value;
+        }
+        for i in (0..len).filter(|&i| valid[i]) {
+            assert_eq!(decoded[i].to_bits(), clean[i].to_bits(), "value at {i}");
+        }
+    }
+
+    #[test]
+    fn masked_encode_of_all_nulls() {
+        let values = vec![f64::NAN; 1500];
+        let bytes = vec![0u8; 1500usize.div_ceil(8)];
+        let (exponents, encoded, indices, patches, offsets) =
+            encode_masked(&values, ValidityBitmap::new(&bytes, 0, values.len()));
+
+        assert_eq!(exponents, Exponents { e: 0, f: 0 });
+        assert_eq!(encoded, vec![0; 1500]);
+        assert!(indices.is_empty() && patches.is_empty());
+        assert_eq!(offsets, vec![0, 0]);
+    }
+
+    #[test]
+    fn flags_to_bits_matches_scalar() {
+        for len in [0, 1, 7, 8, 9, 63, 64] {
+            let flags: Vec<u8> = (0..len).map(|i| u8::from((i * 7 + 3) % 5 < 2)).collect();
+            let expected = flags
+                .iter()
+                .enumerate()
+                .fold(0u64, |bits, (i, &flag)| bits | u64::from(flag) << i);
+            assert_eq!(flags_to_bits(&flags), expected, "len {len}");
+        }
+        assert_eq!(flags_to_bits(&[1; 64]), u64::MAX);
     }
 }

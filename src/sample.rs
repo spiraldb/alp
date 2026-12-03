@@ -1,5 +1,6 @@
 //! Subsampling shared by the two encoders' parameter searches.
 
+use crate::ValidityBitmap;
 use std::ops::Range;
 
 /// Ascending, disjoint ranges reused by every candidate in a parameter search.
@@ -64,11 +65,63 @@ impl SamplePlan {
             .iter()
             .flat_map(move |range| values[range.start..range.end].iter())
     }
+
+    /// Selected valid elements in input order, for a plan made over the count of valid values.
+    ///
+    /// The plan counts valid values only, so range `a..b` selects the valid values of rank `a` up
+    /// to `b`. Null slots are not read. When every value is valid, this selects the same elements
+    /// as [`Self::iter`].
+    ///
+    /// Panics if `validity` and `values` differ in length.
+    pub(crate) fn gather_valid<T: Copy>(&self, values: &[T], validity: ValidityBitmap) -> Vec<T> {
+        assert_eq!(validity.len(), values.len());
+
+        let mut sample = Vec::with_capacity(self.count);
+        let mut ranges = self.ranges.iter().peekable();
+        let mut rank = 0;
+
+        for (word, start, _) in validity.words() {
+            let Some(next) = ranges.peek() else {
+                break;
+            };
+
+            let word_rank = rank;
+            rank += word.count_ones() as usize;
+
+            // Skip the whole word when the next range starts after it.
+            if next.start >= rank {
+                continue;
+            }
+
+            let mut bits = word;
+            let mut bit_rank = word_rank;
+            while bits != 0 {
+                let Some(range) = ranges.peek() else {
+                    break;
+                };
+
+                if bit_rank >= range.end {
+                    ranges.next();
+                    continue;
+                }
+
+                if bit_rank >= range.start {
+                    sample.push(values[start + bits.trailing_zeros() as usize]);
+                }
+
+                bits &= bits - 1;
+                bit_rank += 1;
+            }
+        }
+
+        sample
+    }
 }
 
 #[cfg(test)]
 mod test {
     use super::SamplePlan;
+    use crate::ValidityBitmap;
 
     const MAX_SAMPLE: usize = 4096;
     const BLOCK: usize = 64;
@@ -130,6 +183,43 @@ mod test {
         assert_eq!(plan.ranges()[0].start, 0);
         let last = plan.ranges().last().expect("eight ranges");
         assert!(last.end > len - 8, "last run {last:?} should reach the end");
+    }
+
+    #[test]
+    fn test_gather_valid_selects_ranks_of_valid_values() {
+        let offset: usize = 13;
+        let len: usize = 5000;
+        let flags: Vec<bool> = (0..offset + len)
+            .map(|i| i % 3 != 0 && i % 17 != 0)
+            .collect();
+        let mut bytes = vec![0u8; (offset + len).div_ceil(8)];
+        for (i, &valid) in flags.iter().enumerate() {
+            bytes[i / 8] |= u8::from(valid) << (i % 8);
+        }
+        let validity = ValidityBitmap::new(&bytes, offset, len);
+        let values: Vec<usize> = (0..len).collect();
+        let valid: Vec<usize> = values
+            .iter()
+            .copied()
+            .filter(|&i| flags[offset + i])
+            .collect();
+
+        for (max_sample, block) in [(64, 8), (67, 11), (MAX_SAMPLE, BLOCK), (len, BLOCK)] {
+            let plan = SamplePlan::subsample(valid.len(), max_sample, block);
+            let expected: Vec<usize> = plan.iter(&valid).copied().collect();
+            assert_eq!(plan.gather_valid(&values, validity), expected);
+        }
+    }
+
+    #[test]
+    fn test_gather_valid_with_all_valid_matches_iter() {
+        let values: Vec<usize> = (0..1000).collect();
+        let bytes = vec![0xffu8; 125];
+        let validity = ValidityBitmap::new(&bytes, 0, values.len());
+
+        let plan = SamplePlan::subsample(values.len(), 32, 8);
+        let expected: Vec<usize> = plan.iter(&values).copied().collect();
+        assert_eq!(plan.gather_valid(&values, validity), expected);
     }
 
     #[test]

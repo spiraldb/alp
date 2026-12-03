@@ -69,6 +69,22 @@
 //! assert_eq!(split.decode(), values);
 //! ```
 //!
+//! # Nulls
+//!
+//! A column with nulls can hold any bits under its nulls. Give the encoders a [`ValidityBitmap`]
+//! and they ignore those bits: [`encode_masked_into`], [`RDEncoder::new_masked`] and
+//! [`RDEncoder::split_parts_masked`] do not sample nulls, do not store them as exceptions, and
+//! write a placeholder in their slots. The bitmap uses the Apache Arrow layout.
+//!
+//! ```
+//! let values = vec![1.5f64, f64::NAN, 2.25, 3.0];
+//! let validity = alp::ValidityBitmap::new(&[0b1101], 0, values.len());
+//!
+//! let encoder = alp::RDEncoder::new_masked(&values, validity);
+//! let split = encoder.split_masked(&values, validity);
+//! assert!(split.left_exceptions().is_empty());
+//! ```
+//!
 //! # Bit-packing
 //!
 //! [fastlanes] packs 1024 values at a time, which is also [`ENCODE_CHUNK_SIZE`], so encode and pack
@@ -222,10 +238,12 @@
 
 pub use alp::*;
 pub use alp_rd::*;
+pub use validity::ValidityBitmap;
 
 mod alp;
 mod alp_rd;
 mod sample;
+mod validity;
 
 // Runs the README's examples as doctests, so they cannot drift from the API they demonstrate.
 #[cfg(doctest)]

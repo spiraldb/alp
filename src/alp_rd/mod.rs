@@ -1,4 +1,5 @@
 use crate::Exceptions;
+use crate::ValidityBitmap;
 use crate::sample::SamplePlan;
 use num_traits::{Float, One, PrimInt, Unsigned, Zero};
 use std::marker::PhantomData;
@@ -449,6 +450,40 @@ impl RDEncoder {
         Self::from_parts(dictionary.right_bit_width, dictionary.patterns().to_vec())
     }
 
+    /// Builds a new encoder from the valid values of `values`.
+    ///
+    /// This is [`Self::new`] for an array with nulls. A clear bit in `validity` marks a null, whose
+    /// value can hold any bits. The dictionary search samples only valid values, so nulls do not
+    /// change the dictionary. When every value is valid, the encoder is the same as the one
+    /// [`Self::new`] builds.
+    ///
+    /// If no value is valid, the encoder is the one [`Self::new`] builds from a single zero.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `validity` is not the same length as `values`.
+    pub fn new_masked<T>(values: &[T], validity: ValidityBitmap) -> Self
+    where
+        T: ALPRDFloat,
+    {
+        assert_eq!(
+            validity.len(),
+            values.len(),
+            "RDEncoder::new_masked: validity must hold exactly one bit per value"
+        );
+
+        let plan = SamplePlan::subsample(validity.true_count(), MAX_SAMPLE, SAMPLE_BLOCK);
+        let sample = plan.gather_valid(values, validity);
+
+        if sample.is_empty() {
+            return Self::new(&[T::zero()]);
+        }
+
+        let dictionary = find_best_dictionary::<T>(&sample, &SamplePlan::full(sample.len()));
+
+        Self::from_parts(dictionary.right_bit_width, dictionary.patterns().to_vec())
+    }
+
     /// Builds a new encoder from known parameters.
     ///
     /// # Panics
@@ -500,7 +535,35 @@ impl RDEncoder {
     where
         T: ALPRDFloat,
     {
-        let (left_parts, right_parts, exception_pos, exception_values) = self.split_parts(doubles);
+        self.make_split(self.split_parts(doubles))
+    }
+
+    /// Encodes the valid values into a [`Split`].
+    ///
+    /// See [`Self::split_parts_masked`] for how nulls are encoded.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `validity` is not the same length as `doubles`, or if the encoder holds no
+    /// dictionary entries.
+    #[inline]
+    pub fn split_masked<T>(&self, doubles: &[T], validity: ValidityBitmap) -> Split<T, T::UINT>
+    where
+        T: ALPRDFloat,
+    {
+        self.make_split(self.split_parts_masked(doubles, validity))
+    }
+
+    /// Collects the output of [`Self::split_parts`] into a [`Split`].
+    #[inline]
+    fn make_split<T>(
+        &self,
+        parts: (Vec<u16>, Vec<T::UINT>, Vec<u64>, Vec<u16>),
+    ) -> Split<T, T::UINT>
+    where
+        T: ALPRDFloat,
+    {
+        let (left_parts, right_parts, exception_pos, exception_values) = parts;
 
         // TODO(aduffy): pack the exception positions.
         let left_exceptions = Exceptions::new(exception_values, exception_pos);
@@ -554,6 +617,50 @@ impl RDEncoder {
         }
     }
 
+    /// Splits the valid values, as [`Self::split_parts`] splits all values.
+    ///
+    /// A clear bit in `validity` marks a null, whose value can hold any bits. A null never becomes
+    /// an exception: its left part holds code zero and its right part holds zero. When every value
+    /// is valid, the result is the same as the result of [`Self::split_parts`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `validity` is not the same length as `doubles`, or if the encoder holds no
+    /// dictionary entries.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn split_parts_masked<T>(
+        &self,
+        doubles: &[T],
+        validity: ValidityBitmap,
+    ) -> (Vec<u16>, Vec<T::UINT>, Vec<u64>, Vec<u16>)
+    where
+        T: ALPRDFloat,
+    {
+        assert!(
+            !self.codes.is_empty(),
+            "codes lookup table must be populated before RD encoding"
+        );
+        assert_eq!(
+            validity.len(),
+            doubles.len(),
+            "RDEncoder::split_parts_masked: validity must hold exactly one bit per value"
+        );
+
+        match &self.reverse {
+            ReverseDict::Window { slots, shift } => {
+                self.split_parts_masked_with(doubles, validity, |pattern| {
+                    window_code(slots, *shift, pattern)
+                })
+            }
+            ReverseDict::Lanes(lanes) => {
+                self.split_parts_masked_with(doubles, validity, |pattern| {
+                    lanes_code(*lanes, pattern)
+                })
+            }
+        }
+    }
+
     /// [`Self::split_parts`], with the reverse dictionary already resolved to a single lookup.
     #[inline(always)]
     fn split_parts_with<T, L>(
@@ -587,6 +694,52 @@ impl RDEncoder {
                     exception_values.push(pattern);
                     exception_pos.push(idx as u64);
                     left_parts.push(0);
+                }
+            }
+        }
+
+        (left_parts, right_parts, exception_pos, exception_values)
+    }
+
+    /// [`Self::split_parts_masked`], with the reverse dictionary already resolved to a single
+    /// lookup.
+    #[inline(always)]
+    fn split_parts_masked_with<T, L>(
+        &self,
+        doubles: &[T],
+        validity: ValidityBitmap,
+        lookup: L,
+    ) -> (Vec<u16>, Vec<T::UINT>, Vec<u64>, Vec<u16>)
+    where
+        T: ALPRDFloat,
+        L: Fn(u16) -> Option<u16>,
+    {
+        let mut left_parts: Vec<u16> = Vec::with_capacity(doubles.len());
+        let mut right_parts: Vec<T::UINT> = Vec::with_capacity(doubles.len());
+        let mut exception_pos: Vec<u64> = Vec::with_capacity(doubles.len() / 4);
+        let mut exception_values: Vec<u16> = Vec::with_capacity(doubles.len() / 4);
+
+        let right_mask = T::UINT::one().shl(self.right_bit_width as _) - T::UINT::one();
+
+        for (word, start, count) in validity.words() {
+            for (bit, v) in doubles[start..start + count].iter().copied().enumerate() {
+                if word >> bit & 1 == 0 {
+                    left_parts.push(0);
+                    right_parts.push(T::UINT::zero());
+                    continue;
+                }
+
+                let bits = T::to_bits(v);
+                right_parts.push(bits & right_mask);
+
+                let pattern = <T as ALPRDFloat>::to_u16(bits.shr(self.right_bit_width as _));
+                match lookup(pattern) {
+                    Some(code) => left_parts.push(code),
+                    None => {
+                        exception_values.push(pattern);
+                        exception_pos.push((start + bit) as u64);
+                        left_parts.push(0);
+                    }
                 }
             }
         }
@@ -1594,5 +1747,83 @@ mod test {
 
         assert_eq!(inline_dict, owned_dict);
         assert_eq!(owned_dict, encoder.codes());
+    }
+
+    #[test]
+    fn test_masked_with_all_valid_matches_unmasked() {
+        for (name, values) in distributions(10_000) {
+            let bytes = crate::validity::bitmap_bytes(&vec![true; values.len()], 6);
+            let validity = crate::ValidityBitmap::new(&bytes, 6, values.len());
+
+            let encoder = RDEncoder::new(&values);
+            let masked = RDEncoder::new_masked(&values, validity);
+            assert_eq!(masked.codes(), encoder.codes(), "{name}");
+            assert_eq!(
+                masked.right_bit_width(),
+                encoder.right_bit_width(),
+                "{name}"
+            );
+            assert_eq!(
+                encoder.split_parts_masked(&values, validity),
+                encoder.split_parts(&values),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_masked_ignores_null_payloads() {
+        let len = 5000;
+        let offset = 3;
+        let valid: Vec<bool> = (0..len).map(|i| i % 10 != 0 && i % 64 != 63).collect();
+        let bytes = crate::validity::bitmap_bytes(&valid, offset);
+        let validity = crate::ValidityBitmap::new(&bytes, offset, len);
+
+        let clean: Vec<f64> = (0..len).map(|i| 1.0 + (i % 64) as f64 * 1e-6).collect();
+        let with_payload = |payload: &dyn Fn(usize) -> f64| -> Vec<f64> {
+            (0..len)
+                .map(|i| if valid[i] { clean[i] } else { payload(i) })
+                .collect()
+        };
+        let zeros = with_payload(&|_| 0.0);
+        // More distinct left parts than a dictionary can hold.
+        let garbage = with_payload(&|i| {
+            f64::from_bits((0x2000 + (i as u64 % 16) * 0x0333) << 48 | 0x5a5a_1234_5678)
+        });
+
+        let encoder = RDEncoder::new_masked(&zeros, validity);
+        let garbage_encoder = RDEncoder::new_masked(&garbage, validity);
+        assert_eq!(garbage_encoder.codes(), encoder.codes());
+        assert_eq!(garbage_encoder.right_bit_width(), encoder.right_bit_width());
+
+        let split = encoder.split_masked(&zeros, validity);
+        let garbage_split = encoder.split_masked(&garbage, validity);
+        assert!(split.left_exceptions().is_empty());
+        assert_eq!(garbage_split.left_parts(), split.left_parts());
+        assert_eq!(garbage_split.right_parts(), split.right_parts());
+        assert!(garbage_split.left_exceptions().is_empty());
+
+        let decoded = split.decode();
+        for i in (0..len).filter(|&i| valid[i]) {
+            assert_eq!(decoded[i].to_bits(), clean[i].to_bits(), "value at {i}");
+        }
+    }
+
+    #[test]
+    fn test_masked_of_all_nulls_and_empty() {
+        let values = vec![f64::NAN; 100];
+        let bytes = [0u8; 13];
+        let validity = crate::ValidityBitmap::new(&bytes, 0, values.len());
+
+        let encoder = RDEncoder::new_masked(&values, validity);
+        assert_eq!(encoder.codes(), RDEncoder::new(&[0.0f64]).codes());
+        let (left, right, positions, exceptions) = encoder.split_parts_masked(&values, validity);
+        assert_eq!(left, vec![0; 100]);
+        assert_eq!(right, vec![0; 100]);
+        assert!(positions.is_empty() && exceptions.is_empty());
+
+        let empty = crate::ValidityBitmap::new(&[], 0, 0);
+        let encoder = RDEncoder::new_masked::<f32>(&[], empty);
+        assert!(encoder.split_parts_masked::<f32>(&[], empty).0.is_empty());
     }
 }
