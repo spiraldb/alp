@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.7](https://github.com/spiraldb/alp/compare/v0.0.6...v0.0.7) - 2026-12-14
+
+### Other
+
+- *(alp-rd)* fuse dictionary decode with output writes ([#157](https://github.com/spiraldb/alp/pull/157))
+- *(deps)* update rust to v1.100.1 ([#164](https://github.com/spiraldb/alp/pull/164))
+
 ## [0.0.6](https://github.com/spiraldb/alp/compare/v0.0.5...v0.0.6) - 2026-11-17
 
 ### Other
