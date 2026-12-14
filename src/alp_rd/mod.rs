@@ -697,20 +697,15 @@ pub fn alp_rd_decode<T: ALPRDFloat>(
     );
 
     if exc_pos.is_empty() {
-        let shift = usize::from(right_bit_width);
-        let dictionary = shifted_dictionary::<T>(left_parts_dict, shift);
         let mut decoded = Vec::with_capacity(right_parts.len());
-        T::combine_buffers(
-            CombineBuffers::Separate {
-                right: right_parts,
-                output: &mut decoded.spare_capacity_mut()[..right_parts.len()],
-            },
+        alp_rd_combine_codes_into::<T>(
+            &mut decoded.spare_capacity_mut()[..right_parts.len()],
+            right_parts,
             left_parts,
-            &dictionary,
-            shift,
+            left_parts_dict,
+            right_bit_width,
         );
-        // SAFETY: the input slices have equal lengths and combine_buffers writes one
-        // initialized word per input into the spare capacity.
+        // SAFETY: alp_rd_combine_codes_into initializes every slot in the supplied slice.
         unsafe { decoded.set_len(right_parts.len()) };
         return decoded.into_iter().map(T::from_bits).collect();
     }
@@ -824,6 +819,64 @@ pub fn alp_rd_combine_codes_inplace<T: ALPRDFloat>(
     T::combine_shifted_codes(right_parts, left_parts, &shifted_dict, shift);
 }
 
+/// Combines dictionary-encoded left parts with borrowed right parts into a caller-owned buffer.
+///
+/// On return, every slot in `output` holds the float's bit pattern. This uses the same code
+/// masking as [`alp_rd_combine_codes_inplace`]. If there are exceptions, replace the high bits
+/// at those positions with the exception values before interpreting the words as floats.
+///
+/// # Panics
+///
+/// Panics if `output`, `right_parts` and `left_parts` differ in length, or if the dictionary
+/// holds more than [`MAX_DICT_SIZE`] entries.
+///
+/// # Examples
+///
+/// ```
+/// let right = [0u32, 1];
+/// let mut words = Vec::with_capacity(right.len());
+/// alp::alp_rd_combine_codes_into::<f32>(
+///     &mut words.spare_capacity_mut()[..right.len()],
+///     &right,
+///     &[0, 1],
+///     &[0x3f80, 0x4000],
+///     16,
+/// );
+/// // SAFETY: the call initialized one word per right part.
+/// unsafe { words.set_len(right.len()) };
+/// assert_eq!(words, [0x3f80_0000, 0x4000_0001]);
+/// ```
+#[inline]
+pub fn alp_rd_combine_codes_into<T: ALPRDFloat>(
+    output: &mut [MaybeUninit<T::UINT>],
+    right_parts: &[T::UINT],
+    left_parts: &[u16],
+    left_parts_dict: &[u16],
+    right_bit_width: u8,
+) {
+    assert_eq!(
+        left_parts.len(),
+        right_parts.len(),
+        "alp_rd_combine_codes_into: left_parts.len != right_parts.len"
+    );
+    assert_eq!(
+        output.len(),
+        right_parts.len(),
+        "alp_rd_combine_codes_into: output.len != right_parts.len"
+    );
+    let shift = usize::from(right_bit_width);
+    let dictionary = shifted_dictionary::<T>(left_parts_dict, shift);
+    T::combine_buffers(
+        CombineBuffers::Separate {
+            right: right_parts,
+            output,
+        },
+        left_parts,
+        &dictionary,
+        shift,
+    );
+}
+
 #[inline]
 fn shifted_dictionary<T: ALPRDFloat>(
     dictionary: &[u16],
@@ -831,7 +884,7 @@ fn shifted_dictionary<T: ALPRDFloat>(
 ) -> [T::UINT; MAX_DICT_SIZE as usize] {
     assert!(
         dictionary.len() <= MAX_DICT_SIZE as usize,
-        "alp_rd_combine_codes_inplace: dictionary larger than MAX_DICT_SIZE"
+        "ALP-RD dictionary larger than MAX_DICT_SIZE"
     );
 
     let mut shifted = [T::UINT::zero(); MAX_DICT_SIZE as usize];
@@ -1054,10 +1107,12 @@ mod test {
     use crate::sample::SamplePlan;
     use crate::{
         MAX_DICT_SIZE, RDEncoder, alp_rd_apply_patches, alp_rd_combine_codes_inplace,
-        alp_rd_combine_inplace, alp_rd_decode, alp_rd_dict_decode_inplace, bit_width,
+        alp_rd_combine_codes_into, alp_rd_combine_inplace, alp_rd_decode,
+        alp_rd_dict_decode_inplace, bit_width,
     };
     use std::cmp::Reverse;
     use std::collections::HashMap;
+    use std::mem::MaybeUninit;
 
     /// A small linear congruential generator, so the tests need no extra dependencies.
     struct Lcg(u64);
@@ -1561,6 +1616,32 @@ mod test {
         f32,
         u32
     );
+
+    #[test]
+    fn combine_into_writes_only_the_output_slice() {
+        // Offset the destination and include a scalar tail after eight SIMD blocks.
+        let mut words = [MaybeUninit::new(u32::MAX); 67];
+        alp_rd_combine_codes_into::<f32>(&mut words[1..66], &[1; 65], &[0; 65], &[0x3f80], 16);
+        // SAFETY: all slots were initialized, including the two canaries.
+        let words = words.map(|word| unsafe { word.assume_init() });
+        assert_eq!(words[0], u32::MAX);
+        assert_eq!(words[1..66], [0x3f80_0001; 65]);
+        assert_eq!(words[66], u32::MAX);
+    }
+
+    #[test]
+    #[should_panic(expected = "output.len != right_parts.len")]
+    fn combine_into_rejects_extra_output_slots() {
+        let mut output = [MaybeUninit::uninit(); 2];
+        alp_rd_combine_codes_into::<f64>(&mut output, &[0], &[0], &[1], 48);
+    }
+
+    #[test]
+    #[should_panic(expected = "left_parts.len != right_parts.len")]
+    fn combine_into_rejects_missing_codes() {
+        let mut output = [MaybeUninit::uninit(); 2];
+        alp_rd_combine_codes_into::<f64>(&mut output, &[0, 1], &[0], &[1], 48);
+    }
 
     #[test]
     fn test_apply_patches_with_offset() {
